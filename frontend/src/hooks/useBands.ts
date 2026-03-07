@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { streamBands } from '../lib/influx'
 import { getMockBands } from '../lib/mockData'
 import { useBandsStore } from '../store/bandsStore'
@@ -50,5 +51,5 @@ export function useBands(channel = 'AF7') {
     }
   }, [channel, setBands, setIsLive])
 
-  return useBandsStore((s) => ({ bands: s.bands, isLive: s.isLive }))
+  return useBandsStore(useShallow((s) => ({ bands: s.bands, isLive: s.isLive })))
 }
