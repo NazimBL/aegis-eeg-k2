@@ -1,0 +1,9 @@
+muselsl
+pylsl
+numpy
+scipy
+python-osc
+influxdb-client
+python-dotenv
+fastapi
+uvicorn[standard]

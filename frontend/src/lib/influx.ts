@@ -1,55 +1,71 @@
-import { InfluxDB } from '@influxdata/influxdb-client'
+/**
+ * lib/influx.ts — rewired to use FastAPI backend
+ *
+ * Previously queried InfluxDB Cloud directly from the browser using
+ * @influxdata/influxdb-client. That approach fails because:
+ *   1. InfluxDB Cloud blocks CORS from browser origins
+ *   2. The InfluxDB token would be exposed in the JS bundle
+ *
+ * Now all data flows through our FastAPI server:
+ *   GET /eeg/bands  →  { timestamp, bands: { TP9: { delta, ...}, AF7: ... } }
+ *   GET /eeg/raw    →  { timestamp, channels: { TP9, AF7, AF8, TP10 } }
+ *
+ * The exported function signatures are IDENTICAL to before — no changes
+ * needed in useBands.ts, bandsStore.ts, or any consumer.
+ */
 
-const INFLUX_URL = import.meta.env.VITE_INFLUX_URL
-const INFLUX_TOKEN = import.meta.env.VITE_INFLUX_TOKEN
-const INFLUX_ORG = import.meta.env.VITE_INFLUX_ORG
-const INFLUX_BUCKET = import.meta.env.VITE_INFLUX_BUCKET
+const BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 
-const client = new InfluxDB({ url: INFLUX_URL, token: INFLUX_TOKEN })
-const queryApi = client.getQueryApi(INFLUX_ORG)
+type BandMap = Record<string, number>
 
-export async function getAlphaBands(): Promise<Record<string, number>> {
-  const query = `from(bucket: "${INFLUX_BUCKET}")
-    |> range(start: -10s)
-    |> filter(fn: (r) => r._measurement == "eeg_bands")
-    |> filter(fn: (r) => r._field == "alpha")
-    |> last()
-  `
-  const result: Record<string, number> = {}
-  for await (const { values, tableMeta } of queryApi.iterateRows(query)) {
-    const row = tableMeta.toObject(values)
-    result[row.channel] = row._value
-  }
-  return result
+// ── Fetch helpers ─────────────────────────────────────────────────────────────
+async function fetchBands(): Promise<{ timestamp: number; bands: Record<string, BandMap> }> {
+  const res = await fetch(`${BASE_URL}/eeg/bands`)
+  if (!res.ok) throw new Error(`API error: ${res.status}`)
+  return res.json()
 }
 
-export async function getAllBands(channel = 'AF7'): Promise<Record<string, number>> {
-  const query = `from(bucket: "${INFLUX_BUCKET}")
-    |> range(start: -10s)
-    |> filter(fn: (r) => r._measurement == "eeg_bands")
-    |> filter(fn: (r) => r.channel == "${channel}")
-    |> last()
-    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
-  `
-  let bands: Record<string, number> = {}
-  for await (const { values, tableMeta } of queryApi.iterateRows(query)) {
-    const row = tableMeta.toObject(values)
-    bands = {
-      delta: row.delta,
-      theta: row.theta,
-      alpha: row.alpha,
-      beta: row.beta,
-      gamma: row.gamma,
+// ── Public API (same signatures as before) ────────────────────────────────────
+
+/**
+ * Get the latest alpha power for every channel.
+ * Returns { TP9: 1.24, AF7: 2.87, AF8: 2.10, TP10: 0.94 }
+ */
+export async function getAlphaBands(): Promise<BandMap> {
+  try {
+    const data   = await fetchBands()
+    const result: BandMap = {}
+    for (const [ch, bands] of Object.entries(data.bands ?? {})) {
+      result[ch] = bands.alpha ?? 0
     }
+    return result
+  } catch {
+    return {}
   }
-  return bands
 }
 
+/**
+ * Get all 5 bands for a single channel.
+ * Returns { delta: 4.2, theta: 1.8, alpha: 2.9, beta: 0.5, gamma: 0.1 }
+ */
+export async function getAllBands(channel = 'AF7'): Promise<BandMap> {
+  try {
+    const data = await fetchBands()
+    return data.bands?.[channel] ?? {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Poll band powers for a channel at intervalMs and call onUpdate each time.
+ * Returns a cleanup function (pass to useEffect return).
+ */
 export function streamBands(
   channel: string,
-  onUpdate: (bands: Record<string, number>) => void,
+  onUpdate: (bands: BandMap) => void,
   intervalMs = 1000
-) {
+): () => void {
   const timer = setInterval(async () => {
     const bands = await getAllBands(channel)
     onUpdate(bands)
