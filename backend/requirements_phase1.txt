@@ -1,4 +1,0 @@
-muselsl
-pylsl
-numpy
-python-osc

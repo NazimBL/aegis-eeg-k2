@@ -1,109 +1,133 @@
 """
-muse_osc_test.py — Phase 1 (OSC path): Verify Muse 2 EEG via Mind Monitor
+muse_osc_test.py — Phase 1: Verify Muse 2 streaming (EEG + Accel + Gyro)
+via Mind Monitor OSC
 
 Why OSC instead of direct BLE?
-  The Windows WinRT BLE stack cancels the GATT service discovery call
-  (get_gatt_services_async) on many laptop Bluetooth adapters — a known driver
-  incompatibility that no bleak version can work around without Visual Studio.
-
-  Mind Monitor (Android/iOS) connects to the Muse 2 flawlessly and can forward
-  all EEG data over OSC (UDP) to any IP on the same WiFi network.
-  This script is the OSC receiver.
+  The Windows WinRT BLE stack cancels GATT service discovery on many laptop
+  Bluetooth adapters (known driver incompatibility). Mind Monitor connects
+  flawlessly and forwards all sensor data over OSC UDP to any IP on the
+  same network.
 
 Setup (one time):
-  1. Connect phone + laptop to the SAME WiFi network.
-  2. In Mind Monitor → Menu → Settings → OSC Stream Host IP
-     → enter YOUR LAPTOP'S IP (find it: ipconfig | findstr IPv4)
-  3. OSC Port: 5000  (default — must match OSC_PORT below)
-  4. Make sure "Stream" toggle is ON in Mind Monitor.
-  5. Run this script, then tap Record/Stream in Mind Monitor.
+  1. Turn on phone Mobile Hotspot → connect laptop to it (avoids AP isolation
+     on university WiFi).
+  2. Find laptop IP on hotspot:  ipconfig | findstr IPv4  (look for 192.168.x.x)
+  3. Mind Monitor → Settings → OSC Stream Host IP = <laptop hotspot IP>
+     OSC Port = 5000
+  4. Enable EEG, Accelerometer, Gyroscope toggles in Mind Monitor.
+  5. Run this script, then tap Stream in Mind Monitor.
 """
 
-import sys
 import time
 import threading
 import numpy as np
 from pythonosc import dispatcher, osc_server
 
 # ── Config ────────────────────────────────────────────────────────────────────
-OSC_IP   = "0.0.0.0"   # listen on all interfaces
-OSC_PORT = 5000         # must match Mind Monitor OSC port setting
+OSC_IP   = "0.0.0.0"
+OSC_PORT = 5000
 
-CHANNELS    = ["TP9", "AF7", "AF8", "TP10"]
-SAMPLE_RATE = 256       # Muse 2 EEG sample rate (Hz)
+EEG_CH   = ["TP9", "AF7", "AF8", "TP10"]
+ACC_CH   = ["Acc_X", "Acc_Y", "Acc_Z"]
+GYRO_CH  = ["Gyr_X", "Gyr_Y", "Gyr_Z"]
+EEG_RATE = 256  # Hz — stats every 256 EEG samples (~1 s)
+IMU_RATE = 52   # Hz — stats every 52 IMU samples (~1 s)
 
-# ── Shared state ───────────────────────────────────────────────────────────────
-sample_count = 0
-window: list[list[float]] = []
-lock = threading.Lock()
+# ── Shared state ──────────────────────────────────────────────────────────────
+_lock      = threading.Lock()
+eeg_count  = 0
+imu_count  = 0
+eeg_window: list = []
+acc_window: list = []
+gyro_window: list = []
 
 
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _print_stats(label: str, channels: list, window: list, elapsed_s: int):
+    arr = np.array(window)
+    print("\n" + "─" * 72)
+    print(f"  📊  {label}  |  last {len(window)} samples  (≈{elapsed_s} s)")
+    hdr = f"  {'Channel':<8} {'Min':>10} {'Max':>10} {'Mean':>10}"
+    print(hdr)
+    print("  " + "─" * (len(hdr) - 2))
+    for i, ch in enumerate(channels):
+        col = arr[:, i]
+        print(f"  {ch:<8} {col.min():>10.3f} {col.max():>10.3f} {col.mean():>10.3f}")
+    print("─" * 72 + "\n")
+
+
+# ── OSC handlers ──────────────────────────────────────────────────────────────
 def handle_eeg(address: str, *args):
-    """Handler for /muse/eeg OSC messages.
-
-    Mind Monitor sends:  /muse/eeg  TP9  AF7  AF8  TP10  (µV, float each)
-    """
-    global sample_count
-
+    global eeg_count
     if len(args) < 4:
-        return  # skip malformed packets
+        return
+    sample = list(args[:4])
+    ts     = time.time()
 
-    sample    = list(args[:4])
-    timestamp = time.time()
+    vals = [f"{EEG_CH[i]}: {sample[i]:>8.2f}" for i in range(4)]
+    print(f"[EEG {ts:.3f}]  " + " | ".join(vals))
 
-    # Per-sample line
-    vals = [f"{CHANNELS[i]}: {sample[i]:>8.2f}" for i in range(4)]
-    print(f"[{timestamp:.3f}]  " + " | ".join(vals))
+    with _lock:
+        eeg_window.append(sample)
+        eeg_count += 1
+        count = eeg_count
 
-    with lock:
-        window.append(sample)
-        sample_count += 1
-        current_count = sample_count
-
-    # Stats block every 256 samples (~1 second)
-    if current_count % SAMPLE_RATE == 0:
-        with lock:
-            recent = window[-SAMPLE_RATE:]
-        arr     = np.array(recent)
-        elapsed = current_count // SAMPLE_RATE
-        print("\n" + "─" * 70)
-        print(f"  📊  Stats — last {SAMPLE_RATE} samples  (≈{elapsed} s elapsed)")
-        hdr = f"  {'Channel':<8} {'Min':>10} {'Max':>10} {'Mean':>10}"
-        print(hdr)
-        print("  " + "─" * (len(hdr) - 2))
-        for i, ch in enumerate(CHANNELS):
-            col = arr[:, i]
-            print(f"  {ch:<8} {col.min():>10.2f} {col.max():>10.2f} {col.mean():>10.2f}")
-        print("─" * 70 + "\n")
+    if count % EEG_RATE == 0:
+        with _lock:
+            recent = list(eeg_window[-EEG_RATE:])
+        _print_stats("EEG — µV", EEG_CH, recent, count // EEG_RATE)
 
 
-def handle_any(address: str, *args):
-    """Catch-all: print non-EEG messages at startup so you can see what's arriving."""
-    # Only log the first few of each address to avoid flooding
-    pass   # uncomment below to debug all OSC messages:
-    # print(f"[OSC] {address}  {args}")
+def handle_acc(address: str, *args):
+    global imu_count
+    if len(args) < 3:
+        return
+    sample = list(args[:3])
+    ts     = time.time()
+
+    vals = [f"{ACC_CH[i]}: {sample[i]:>7.4f}" for i in range(3)]
+    print(f"[ACC {ts:.3f}]  " + " | ".join(vals) + "  g")
+
+    with _lock:
+        acc_window.append(sample)
+        imu_count += 1
+        count = imu_count
+
+    if count % IMU_RATE == 0:
+        with _lock:
+            recent = list(acc_window[-IMU_RATE:])
+        _print_stats("ACC — g", ACC_CH, recent, count // IMU_RATE)
 
 
+def handle_gyro(address: str, *args):
+    if len(args) < 3:
+        return
+    sample = list(args[:3])
+    ts     = time.time()
+
+    vals = [f"{GYRO_CH[i]}: {sample[i]:>8.2f}" for i in range(3)]
+    print(f"[GYR {ts:.3f}]  " + " | ".join(vals) + "  °/s")
+
+    with _lock:
+        gyro_window.append(sample)
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    print("=" * 70)
-    print("  Muse 2 EEG — Mind Monitor OSC Receiver")
-    print("=" * 70)
-    print(f"\n  Listening for OSC on  {OSC_IP}:{OSC_PORT}")
-    print()
-    print("  ⚠️  Make sure:")
-    print("    1. Phone and laptop are on the SAME WiFi network")
-    print("    2. Mind Monitor → Settings → OSC Stream Host IP = THIS laptop's IP")
-    print("    3. OSC Port is set to", OSC_PORT)
-    print("    4. You tap Start in Mind Monitor after this script is running\n")
-    print("  Press Ctrl+C to stop.\n")
-    print("─" * 70)
+    print("=" * 72)
+    print("  Muse 2 — EEG + Accelerometer + Gyroscope  (Mind Monitor OSC)")
+    print("=" * 72)
+    print(f"\n  Listening on  {OSC_IP}:{OSC_PORT}")
+    print("  Waiting for Mind Monitor to stream …  (Ctrl+C to stop)\n")
+    print("─" * 72)
 
     d = dispatcher.Dispatcher()
-    d.map("/muse/eeg", handle_eeg)
-    d.set_default_handler(handle_any)
+    d.map("/muse/eeg",  handle_eeg)
+    d.map("/muse/acc",  handle_acc)
+    d.map("/muse/gyro", handle_gyro)
+    d.set_default_handler(lambda addr, *a: None)
 
     server = osc_server.ThreadingOSCUDPServer((OSC_IP, OSC_PORT), d)
-
     try:
         server.serve_forever()
     except KeyboardInterrupt:
