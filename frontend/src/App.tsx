@@ -1,141 +1,150 @@
-import { useRef, useEffect } from 'react'
-import { gsap } from 'gsap'
-import { useBands } from './hooks/useBands'
-import { useBandsStore } from './store/bandsStore'
-import { getMockInsight } from './lib/mockData'
-import './App.css'
+import { useEffect, useRef } from 'react'
+import gsap from 'gsap'
 
-const CHANNELS = ['TP9', 'AF7', 'AF8', 'TP10'] as const
+import { Header }          from './components/Header'
+import { ConnectionScreen } from './components/ConnectionScreen'
+import { SensingTriad }    from './components/SensingTriad'
+import { SystemStateCard } from './components/SystemStateCard'
+import { StressTestCard }  from './components/StressTestCard'
+import { WaveformCanvas }  from './components/WaveformCanvas'
+import { BiometricStrip }  from './components/BiometricStrip'
+import { EventLog }        from './components/EventLog'
 
-const BAND_CONFIG = [
-  { key: 'delta', greek: 'δ', label: 'Delta', hz: '0.5–4 Hz', desc: 'Deep sleep', color: '#818cf8' },
-  { key: 'theta', greek: 'θ', label: 'Theta', hz: '4–8 Hz', desc: 'Drowsy', color: '#a78bfa' },
-  { key: 'alpha', greek: 'α', label: 'Alpha', hz: '8–13 Hz', desc: 'Relaxed', color: '#34d399' },
-  { key: 'beta', greek: 'β', label: 'Beta', hz: '13–30 Hz', desc: 'Focused', color: '#fbbf24' },
-  { key: 'gamma', greek: 'γ', label: 'Gamma', hz: '30–45 Hz', desc: 'Cognitive load', color: '#f87171' },
-] as const
+import { useHealth }    from './hooks/useHealth'
+import { useRawEEG }    from './hooks/useRawEEG'
+import { useBands }     from './hooks/useBands'
+import { useInsight }   from './hooks/useInsight'
+import { useNarrative } from './hooks/useNarrative'
 
-const STATE_COLORS: Record<string, string> = {
-  STABLE: '#34d399',
-  WATCH: '#fbbf24',
-  CRITICAL: '#f87171',
-  CALIBRATING: '#818cf8',
-}
+function App() {
+  // ── Data hooks ─────────────────────────────────────────────────────────────
+  // All hooks are self-contained and write directly to the Zustand store.
+  // Order matters: useHealth must fire first to set connection state.
+  useHealth()
+  useRawEEG()
+  useBands()
+  useInsight()
+  useNarrative()
 
-// ── Band bar with GSAP animation ───────────────────────────────────────────────
-function BandBar({ band, value, max }: {
-  band: typeof BAND_CONFIG[number]
-  value: number
-  max: number
-}) {
-  const fillRef = useRef<HTMLDivElement>(null)
-  const pct = max > 0 ? Math.min((value / max) * 100, 100) : 0
+  // ── CRT boot animation ─────────────────────────────────────────────────────
+  const rootRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (fillRef.current) {
-      gsap.to(fillRef.current, { width: `${pct}%`, duration: 0.55, ease: 'power2.out' })
-    }
-  }, [pct])
+    const el = rootRef.current
+    if (!el) return
 
-  return (
-    <div className="band-row">
-      <div className="band-meta">
-        <span className="band-greek" style={{ color: band.color }}>{band.greek}</span>
-        <div className="band-text">
-          <span className="band-label">{band.label}</span>
-          <span className="band-sub">{band.hz} · {band.desc}</span>
-        </div>
-      </div>
-      <div className="band-track">
-        <div ref={fillRef} className="band-fill" style={{ backgroundColor: band.color }} />
-      </div>
-      <span className="band-value">{value.toFixed(2)}</span>
-    </div>
-  )
-}
+    // 1. Set explicit initial states — fromTo() guarantees both ends
+    //    regardless of whatever GSAP may have set on a previous run
+    gsap.set(el, { scaleY: 0.005, transformOrigin: 'center center' })
+    gsap.set('.aegis-content', { opacity: 0, filter: 'blur(5px)' })
+    gsap.set('.aegis-card', { opacity: 0 })
 
-// ── Main dashboard ─────────────────────────────────────────────────────────────
-export default function App() {
-  const { channel, setChannel } = useBandsStore()
-  const { bands, isLive } = useBands(channel)
-  const insight = getMockInsight()
+    const tl = gsap.timeline({ delay: 0.1 })
 
-  const values = BAND_CONFIG.map(b => bands[b.key] ?? 0)
-  const max = Math.max(...values, 0.01)
+    // 1. Screen snaps open from a thin horizontal line
+    tl.to(el, {
+      scaleY: 1,
+      duration: 0.35,
+      ease: 'power3.out',
+    })
 
-  // mount entrance animation
-  const cardRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    gsap.fromTo(
-      cardRef.current,
-      { opacity: 0, y: 32 },
-      { opacity: 1, y: 0, duration: 0.7, ease: 'power3.out' },
+    // 2. Content resolves out of blur — feels like phosphors settling
+    tl.to('.aegis-content', {
+      opacity: 1,
+      filter: 'blur(0px)',
+      duration: 0.55,
+      ease: 'power2.out',
+    }, '-=0.1')
+
+    // 3. AEGIS title flickers once with neon glow
+    tl.to('.aegis-title', {
+      opacity: 0.15,
+      duration: 0.04,
+      yoyo: true,
+      repeat: 5,
+      ease: 'none',
+    }, '-=0.35')
+
+    // 4. Bento cards stagger in — explicit fromTo so destination is always 1
+    tl.fromTo('.aegis-card',
+      { opacity: 0 },
+      { opacity: 1, duration: 0.22, stagger: { amount: 0.4, from: 'start' }, ease: 'power2.out' },
+      '-=0.25'
     )
+
+    // No cleanup — this is a one-shot boot animation
   }, [])
 
   return (
-    <div className="aegis-root">
-      {/* ── header ── */}
-      <header className="aegis-header">
-        <div className="header-brand">
-          <div className="brand-dot" />
-          <span className="brand-name">AEGIS</span>
-        </div>
-        <h1 className="header-title">Brain State Monitor</h1>
-        <div className={`live-pill ${isLive ? 'live' : 'mock'}`}>
-          <span className="live-dot" />
-          {isLive ? 'LIVE' : 'MOCK'}
-        </div>
-      </header>
+    /*
+     * h-screen + overflow-hidden locks the entire layout to the viewport.
+     * This prevents canvas redraws and flex/grid height recalculations
+     * from ever pushing content outside the screen boundary.
+     */
+    <div
+      ref={rootRef}
+      className="aegis-dashboard h-screen overflow-hidden flex flex-col"
+      style={{ backgroundColor: '#080c14' }}
+    >
+      <ConnectionScreen />
 
-      {/* ── state badge ── */}
-      <div className="insight-row">
-        <div
-          className="insight-badge"
-          style={{ borderColor: STATE_COLORS[insight.state] ?? '#818cf8', color: STATE_COLORS[insight.state] }}
-        >
-          <span className="insight-state">{insight.state}</span>
-          <span className="insight-conf">{(insight.confidence * 100).toFixed(0)}% confidence</span>
-        </div>
-        <span className="insight-hint">
-          {channel} · {isLive ? 'Real EEG data' : 'Simulated data — start Mind Monitor to go live'}
-        </span>
+      {/* ── Header ── */}
+      <div className="aegis-content flex-shrink-0">
+        <Header />
       </div>
 
-      {/* ── channel tabs ── */}
-      <div className="channel-row">
-        {CHANNELS.map(ch => (
-          <button
-            key={ch}
-            className={`channel-btn ${ch === channel ? 'active' : ''}`}
-            onClick={() => setChannel(ch)}
-          >
-            {ch}
-          </button>
-        ))}
-      </div>
-
-      {/* ── band card ── */}
-      <div ref={cardRef} className="bands-card">
-        <div className="bands-card-header">
-          <span className="card-title">Band Power</span>
-          <span className="card-unit">µV²/Hz</span>
+      {/*
+       * ── Bento grid ──
+       *
+       * flex-1 min-h-0: fills remaining viewport height without overflowing.
+       * min-h-0 is critical — without it a flex child ignores overflow:hidden
+       * and can grow past the parent's boundary.
+       *
+       * Desktop (lg+) explicit row heights via grid-template-rows:
+       *   Row 2 (Sensing Triad): 170px fixed
+       *   Row 3 (System + Stress): 230px fixed
+       *   Row 4 (Biometrics / Waveform / Log): 1fr — takes all remaining space
+       *
+       * Mobile: single column, auto rows, natural scroll.
+       */}
+      <main
+        className="aegis-content flex-1 min-h-0 grid gap-px p-px
+                   grid-cols-1
+                   lg:grid-cols-6 lg:grid-rows-[170px_230px_1fr]"
+        style={{ backgroundColor: '#080c14' }}
+      >
+        {/* ROW 2 */}
+        <div className="col-span-1 lg:col-span-6 min-h-0 aegis-card">
+          <SensingTriad />
         </div>
-        <div className="bands-list">
-          {BAND_CONFIG.map(band => (
-            <BandBar
-              key={band.key}
-              band={band}
-              value={bands[band.key] ?? 0}
-              max={max}
-            />
-          ))}
-        </div>
-      </div>
 
-      <p className="aegis-footer">
-        Muse 2 · 256 Hz · Welch PSD · MIT Media Lab Hackathon 2026
-      </p>
+        {/* ROW 3 LEFT */}
+        <div className="col-span-1 lg:col-span-4 min-h-0 aegis-card">
+          <SystemStateCard />
+        </div>
+
+        {/* ROW 3 RIGHT */}
+        <div className="col-span-1 lg:col-span-2 min-h-0 aegis-card">
+          <StressTestCard />
+        </div>
+
+        {/* ROW 4A */}
+        <div className="col-span-1 lg:col-span-1 min-h-0 aegis-card">
+          <BiometricStrip />
+        </div>
+
+        {/* ROW 4B */}
+        <div className="col-span-1 lg:col-span-3 min-h-0 aegis-card">
+          <WaveformCanvas />
+        </div>
+
+        {/* ROW 4C */}
+        <div className="col-span-1 lg:col-span-2 min-h-0 aegis-card">
+          <EventLog />
+        </div>
+      </main>
     </div>
   )
 }
+
+export default App
